@@ -4,7 +4,7 @@ Sistema web para administrar la cartera de préstamos de una empresa: clientes, 
 
 ## Stack
 
-- Next.js 14 (App Router) + React 18 + TypeScript
+- Next.js 16 (App Router) + React 19 + TypeScript
 - Prisma 6 + PostgreSQL (Neon)
 - Tailwind CSS + shadcn/ui
 - Despliegue en Vercel (cada push a `main` despliega a producción)
