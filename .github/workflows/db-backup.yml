@@ -1,0 +1,65 @@
+name: Backup base de datos producción
+
+on:
+  schedule:
+    # 06:00 UTC = 03:00 en Paraguay
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: db-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      # R2 no admite los checksums que AWS CLI v2 envía por defecto desde la 2.23
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+      R2_BUCKET: ${{ secrets.R2_BUCKET }}
+    steps:
+      # pg_dump debe ser de la misma versión mayor que el servidor de Neon (18)
+      - name: Instalar cliente PostgreSQL 18
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y -qq postgresql-client-18
+
+      - name: Generar dump
+        env:
+          PGURL: ${{ secrets.PROD_DATABASE_URL }}
+        run: |
+          FILE="prod-$(date -u +%Y-%m-%d).dump"
+          /usr/lib/postgresql/18/bin/pg_dump "$PGURL" -Fc --no-owner --no-acl -f "$FILE"
+          TABLES=$(/usr/lib/postgresql/18/bin/pg_restore --list "$FILE" | grep -c "TABLE DATA" || true)
+          echo "Tablas en el dump: $TABLES"
+          if [ "$TABLES" -lt 1 ]; then echo "Dump sin datos de tablas" >&2; exit 1; fi
+          echo "FILE=$FILE" >> "$GITHUB_ENV"
+
+      - name: Cifrar dump
+        env:
+          BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+        run: |
+          printf '%s' "$BACKUP_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+            --symmetric --cipher-algo AES256 -o "$FILE.gpg" "$FILE"
+          rm -f "$FILE"
+
+      # La retención la aplican las reglas de ciclo de vida del bucket según el prefijo
+      - name: Subir a Cloudflare R2
+        run: |
+          aws s3 cp "$FILE.gpg" "s3://$R2_BUCKET/daily/$FILE.gpg" --endpoint-url "$R2_ENDPOINT" --only-show-errors
+          if [ "$(date -u +%u)" = "7" ]; then
+            aws s3 cp "$FILE.gpg" "s3://$R2_BUCKET/weekly/$FILE.gpg" --endpoint-url "$R2_ENDPOINT" --only-show-errors
+          fi
+          if [ "$(date -u +%d)" = "01" ]; then
+            aws s3 cp "$FILE.gpg" "s3://$R2_BUCKET/monthly/$FILE.gpg" --endpoint-url "$R2_ENDPOINT" --only-show-errors
+          fi
